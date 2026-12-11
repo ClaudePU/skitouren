@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:latlong2/latlong.dart';
+import 'package:latlong2/latlong.dart' hide Path;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'services.dart';
@@ -284,6 +284,103 @@ class TourTile extends StatelessWidget {
       );
 }
 
+/// Gefahrenstufen-Symbol im Stil des SLF-Bulletins (Berg mit Farbe der Stufe).
+class DangerIcon extends StatelessWidget {
+  final int level;
+  final double size;
+  const DangerIcon(this.level, {this.size = 46, super.key});
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: size, height: size,
+        child: CustomPaint(painter: _DangerPainter(level, Theme.of(context).colorScheme.onSurface)),
+      );
+}
+
+class _DangerPainter extends CustomPainter {
+  final int level;
+  final Color line;
+  _DangerPainter(this.level, this.line);
+  @override
+  void paint(Canvas c, Size s) {
+    final w = s.width, h = s.height;
+    final mountain = Path()
+      ..moveTo(w * .04, h * .92)
+      ..lineTo(w * .5, h * .12)
+      ..lineTo(w * .96, h * .92)
+      ..close();
+    final fill = Paint();
+    if (level >= 1 && level <= 4) {
+      fill.color = dangerColor[level - 1];
+      c.drawPath(mountain, fill);
+    } else if (level == 5) {
+      // Stufe 5: rot-schwarz kariert wie im Bulletin
+      c.save();
+      c.clipPath(mountain);
+      const n = 6;
+      for (var i = 0; i < n; i++) {
+        for (var j = 0; j < n; j++) {
+          fill.color = (i + j).isEven ? const Color(0xFFE8231B) : Colors.black;
+          c.drawRect(Rect.fromLTWH(w * i / n, h * j / n, w / n + .5, h / n + .5), fill);
+        }
+      }
+      c.restore();
+    } else {
+      fill.color = Colors.grey;
+      c.drawPath(mountain, fill);
+    }
+    c.drawPath(mountain, Paint()..style = PaintingStyle.stroke..strokeWidth = 1.2..color = line.withValues(alpha: .6));
+    final tp = TextPainter(
+      text: TextSpan(
+        text: level >= 1 ? '$level' : '?',
+        style: TextStyle(fontSize: h * .38, fontWeight: FontWeight.w900, color: level >= 4 ? Colors.white : Colors.black),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(c, Offset((w - tp.width) / 2, h * .9 - tp.height));
+  }
+
+  @override
+  bool shouldRepaint(_DangerPainter o) => o.level != level || o.line != line;
+}
+
+/// Expositionsrose wie im SLF-Bulletin: betroffene Hangrichtungen dunkel.
+class AspectRose extends StatelessWidget {
+  final List<String> aspects; // deutsche Kürzel N, NO, O, SO, S, SW, W, NW
+  final double size;
+  const AspectRose(this.aspects, {this.size = 46, super.key});
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return SizedBox(
+      width: size, height: size,
+      child: CustomPaint(painter: _RosePainter(aspects.toSet(), cs.onSurface, cs.onSurface.withValues(alpha: .12))),
+    );
+  }
+}
+
+class _RosePainter extends CustomPainter {
+  static const order = ['N', 'NO', 'O', 'SO', 'S', 'SW', 'W', 'NW'];
+  final Set<String> on;
+  final Color dark, light;
+  _RosePainter(this.on, this.dark, this.light);
+  @override
+  void paint(Canvas c, Size s) {
+    final ctr = Offset(s.width / 2, s.height / 2 + 4);
+    final r = s.width / 2 - 6;
+    final rect = Rect.fromCircle(center: ctr, radius: r);
+    for (var i = 0; i < 8; i++) {
+      final start = -math.pi / 2 - math.pi / 8 + i * math.pi / 4;
+      c.drawArc(rect, start, math.pi / 4, true, Paint()..color = on.contains(order[i]) ? dark : light);
+      c.drawArc(rect, start, math.pi / 4, true, Paint()..style = PaintingStyle.stroke..strokeWidth = 1..color = dark.withValues(alpha: .4));
+    }
+    final tp = TextPainter(text: TextSpan(text: 'N', style: TextStyle(fontSize: 9, fontWeight: FontWeight.w800, color: dark)), textDirection: TextDirection.ltr)..layout();
+    tp.paint(c, Offset(ctr.dx - tp.width / 2, ctr.dy - r - tp.height));
+  }
+
+  @override
+  bool shouldRepaint(_RosePainter o) => o.on.length != on.length || !o.on.containsAll(on) || o.dark != dark;
+}
+
 class AvalancheCard extends StatelessWidget {
   final AppState app;
   final LatLng point;
@@ -294,25 +391,32 @@ class AvalancheCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final a = app.slf.hasData ? app.slf.at(point, lo: lo, hi: hi) : null;
     final risky = a != null && a.level >= 3 && tour != null && tour!.level != Level.leicht;
+    final small = Theme.of(context).textTheme.bodySmall;
     return Card(
       color: risky ? const Color(0x33FF9A00) : null,
       child: InkWell(
         onTap: () => openUrl(slfBulletinWeb),
         child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            DangerBox(a?.level ?? 0),
-            const SizedBox(width: 12),
+          padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+          child: Row(children: [
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(a == null ? 'Lawinengefahr: ${app.slfError ?? 'keine Angabe für diesen Ort'}' : 'Lawinengefahr ${a.level}, ${a.name}', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
-                if (a != null) Text('${a.region.isEmpty ? '' : '${a.region} · '}${a.elevation}${a.aspects.isEmpty ? '' : ' · Expositionen ${a.aspects.join(', ')}'}'),
-                if (tour != null) Text('Exposition dieser Tour: ${tour!.exposition}'),
-                if (risky) const Text('Achtung: Ab Stufe 3 nur mit viel Erfahrung. Bulletin genau lesen.', style: TextStyle(fontWeight: FontWeight.w700)),
-                const SizedBox(height: 4),
-                Text('Quelle: SLF · publiziert ${_hm(a?.published)} · nächstes Bulletin ${_hm(a?.nextUpdate)} · Antippen für ganzes Bulletin', style: Theme.of(context).textTheme.bodySmall),
+                Text(a == null ? 'Lawinengefahr' : 'Lawinengefahr ${a.level} · ${a.name}', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                const SizedBox(height: 2),
+                if (a == null)
+                  Text(app.slfError ?? 'Keine Angabe für diesen Ort', style: small)
+                else
+                  Text([if (a.region.isNotEmpty) a.region, a.elevation].join(' · '), style: small, maxLines: 2, overflow: TextOverflow.ellipsis),
+                if (tour != null) Text('Tour-Exposition: ${tour!.exposition}', style: small),
+                if (risky) const Padding(padding: EdgeInsets.only(top: 2), child: Text('Ab Stufe 3: nur mit Erfahrung, Bulletin lesen!', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12))),
+                const SizedBox(height: 3),
+                Text('SLF · ${_hm(a?.published)} · nächstes ${_hm(a?.nextUpdate)}  ›', style: small?.copyWith(fontSize: 11)),
               ]),
             ),
+            const SizedBox(width: 6),
+            DangerIcon(a?.level ?? 0),
+            const SizedBox(width: 6),
+            AspectRose(a?.aspects ?? const []),
           ]),
         ),
       ),
@@ -327,21 +431,32 @@ class WeatherCard extends StatelessWidget {
   const WeatherCard(this.w, this.title, {this.error, super.key});
   @override
   Widget build(BuildContext context) {
-    Widget cell(String v, String l) => Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(v, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)), Text(l, style: Theme.of(context).textTheme.bodySmall)]));
+    final small = Theme.of(context).textTheme.bodySmall;
+    Widget cell(IconData i, String v, String l) => Expanded(
+          child: Column(children: [
+            Icon(i, size: 18, color: glacier),
+            Text(v, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800), maxLines: 1),
+            Text(l, style: small?.copyWith(fontSize: 10), maxLines: 1, overflow: TextOverflow.ellipsis),
+          ]),
+        );
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.fromLTRB(10, 10, 10, 8),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
-          const SizedBox(height: 8),
+          Text(title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+          const SizedBox(height: 6),
           if (w == null)
-            Text(error ?? 'Lädt…')
+            Text(error ?? 'Lädt…', style: small)
           else ...[
-            Row(children: [cell('${_n(w!.temp)}°', 'Temperatur'), cell('${_n(w!.wind)} km/h', 'Wind'), cell('${_n(w!.gusts)} km/h', 'Böen')]),
-            const SizedBox(height: 8),
-            Row(children: [cell('${_n(w!.snowYesterday)} cm', 'Neuschnee gestern'), cell('${_n(w!.snowToday)} cm', 'Neuschnee heute'), cell('${_n(w!.freezing)} m', 'Nullgradgrenze')]),
-            const SizedBox(height: 6),
-            Text('Modell MeteoSchweiz ICON-CH via Open-Meteo · Stand ${_hm(w!.fetchedAt)}', style: Theme.of(context).textTheme.bodySmall),
+            Row(children: [
+              cell(Icons.thermostat, '${_n(w!.temp)}°', 'Temp.'),
+              cell(Icons.air, _n(w!.wind), 'Wind km/h'),
+              cell(Icons.storm, _n(w!.gusts), 'Böen km/h'),
+              cell(Icons.ac_unit, '${_n(w!.snowToday)}/${_n(w!.snowYesterday)}', 'Neuschnee cm'),
+              cell(Icons.landscape, _n(w!.freezing), '0°-Grenze m'),
+            ]),
+            const SizedBox(height: 4),
+            Text('Neuschnee heute/gestern · MeteoSchweiz ICON-CH via Open-Meteo · ${_hm(w!.fetchedAt)}', style: small?.copyWith(fontSize: 11)),
           ],
         ]),
       ),
