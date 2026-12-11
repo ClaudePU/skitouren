@@ -6,6 +6,8 @@ import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart' hide Path;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'offline.dart';
+import 'safety.dart';
 import 'services.dart';
 import 'tours.dart';
 
@@ -32,6 +34,10 @@ class AppState extends ChangeNotifier {
   String? gpsError;
   Set<String> saved = {};
   Map<String, String> badges = {};
+  List<LogEntry> log = [];
+  String sosNumber = '';
+  Set<String> offline = {};
+  String? slfNote; // z.B. "Offline: Bulletin von 08:00"
 
   Weather? hereWeather;
   String? slfError, weatherError;
@@ -53,6 +59,9 @@ class AppState extends ChangeNotifier {
       final i = s.indexOf('|');
       if (i > 0) badges[s.substring(0, i)] = s.substring(i + 1);
     }
+    log = decodeLog(p.getString('log'));
+    sosNumber = p.getString('sos') ?? '';
+    offline = (p.getStringList('offline') ?? []).toSet();
     notifyListeners();
     if (useGps) await locate();
     await refresh();
@@ -68,6 +77,9 @@ class AppState extends ChangeNotifier {
     p.setBool('gps', useGps);
     p.setStringList('saved', saved.toList());
     p.setStringList('badges', badges.entries.map((e) => '${e.key}|${e.value}').toList());
+    p.setString('log', encodeLog(log));
+    p.setString('sos', sosNumber);
+    p.setStringList('offline', offline.toList());
   }
 
   Future<void> locate() async {
@@ -91,8 +103,12 @@ class AppState extends ChangeNotifier {
     try {
       await slf.load();
       slfError = null;
+      slfNote = null;
+      TileCache.writeText('slf.json', slf.raw!).ignore();
+      _prefs?.setString('slf_time', slf.fetchedAt!.toIso8601String());
     } catch (e) {
-      slfError = 'Lawinenbulletin nicht erreichbar';
+      slfError = 'Lawinenbulletin nicht erreichbar (kein Netz?)';
+      await _loadSlfOffline();
     }
     try {
       hereWeather = await weather.at(here, force: true);
@@ -105,6 +121,30 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> _loadSlfOffline() async {
+    try {
+      final body = await TileCache.readText('slf.json');
+      final t = DateTime.tryParse(_prefs?.getString('slf_time') ?? '');
+      if (body == null || t == null) return;
+      if (!slf.hasData) slf.loadString(body, t);
+      slfNote = 'Offline: gespeichertes Bulletin, geladen am ${_date(t)} ${_hm(t)}. Kann veraltet sein!';
+    } catch (_) {}
+  }
+
+  /// Gipfel erreicht: Abzeichen + Tourenbuch. Gibt neu freigeschaltete Abzeichen zurück.
+  List<Achievement> addSummit(Tour t, int minutes) {
+    final before = achievements.where((a) => a.done(log)).map((a) => a.id).toSet();
+    badges.putIfAbsent(t.id, () => _date(DateTime.now()));
+    log.add(LogEntry(t.id, DateTime.now(), minutes));
+    _save();
+    notifyListeners();
+    return achievements.where((a) => a.done(log) && !before.contains(a.id)).toList();
+  }
+
+  void removeLog(LogEntry e) { log.remove(e); _save(); notifyListeners(); }
+  void setSos(String n) { sosNumber = n.trim(); _save(); notifyListeners(); }
+  void setOffline(String id, bool v) { v ? offline.add(id) : offline.remove(id); _save(); notifyListeners(); }
+
   void setTheme(ThemeMode m) { theme = m; _save(); notifyListeners(); }
   void setRadius(double r) { radius = r; _save(); notifyListeners(); }
   void setPlace(String? p) {
@@ -115,7 +155,6 @@ class AppState extends ChangeNotifier {
     refresh();
   }
   void toggleSaved(String id) { saved.contains(id) ? saved.remove(id) : saved.add(id); _save(); notifyListeners(); }
-  void addBadge(String id) { badges.putIfAbsent(id, () => _date(DateTime.now())); _save(); notifyListeners(); }
 
   double distanceKm(LatLng p) => const Distance().as(LengthUnit.Meter, here, p) / 1000;
   List<Tour> nearTours() {
@@ -130,6 +169,19 @@ class AppState extends ChangeNotifier {
 
 String _hm(DateTime? d) => d == null ? '--:--' : '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
 String _date(DateTime d) => '${d.day}.${d.month}.${d.year}';
+/// Längste angegebene Zeit in Minuten, z.B. "2:30–3 h" -> 180, "ca. 2 h" -> 120.
+int maxMinutes(String time) {
+  var best = 0;
+  for (final m in RegExp(r'(\d+)(?::(\d+))?').allMatches(time)) {
+    final v = int.parse(m[1]!) * 60 + int.parse(m[2] ?? '0');
+    if (v > best) best = v;
+  }
+  return best;
+}
+
+AmpelResult rateHere(AppState app, Tour t, [Weather? w]) =>
+    rateTour(t, app.slf.hasData ? app.slf.at(t.summitPos ?? t.startPos, lo: t.startAlt, hi: t.summitAlt) : null, w ?? app.hereWeather);
+
 String _n(double? v, [int dec = 0]) => v == null ? '–' : v.toStringAsFixed(dec);
 
 Future<void> openUrl(String u) => launchUrl(Uri.parse(u), mode: LaunchMode.externalApplication);
@@ -279,7 +331,14 @@ class TourTile extends StatelessWidget {
             padding: const EdgeInsets.only(top: 4),
             child: Wrap(spacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [LevelChip(t.level), Text('SAC ${t.sac} · ${t.time} · ↑ ${t.ascent} m')]),
           ),
-          trailing: Text('${app.distanceKm(t.startPos).toStringAsFixed(1)} km', style: const TextStyle(fontWeight: FontWeight.w700)),
+          trailing: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.end, children: [
+            Text('${app.distanceKm(t.startPos).toStringAsFixed(1)} km', style: const TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 4),
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              if (app.offline.contains(t.id)) const Padding(padding: EdgeInsets.only(right: 4), child: Icon(Icons.download_done, size: 16)),
+              Container(width: 12, height: 12, decoration: BoxDecoration(shape: BoxShape.circle, color: ampelColor[rateHere(app, t).ampel])),
+            ]),
+          ]),
         ),
       );
 }
@@ -408,6 +467,7 @@ class AvalancheCard extends StatelessWidget {
                 else
                   Text([if (a.region.isNotEmpty) a.region, a.elevation].join(' · '), style: small, maxLines: 2, overflow: TextOverflow.ellipsis),
                 if (tour != null) Text('Tour-Exposition: ${tour!.exposition}', style: small),
+                if (app.slfNote != null) Text(app.slfNote!, style: small?.copyWith(color: red, fontWeight: FontWeight.w700)),
                 if (risky) const Padding(padding: EdgeInsets.only(top: 2), child: Text('Ab Stufe 3: nur mit Erfahrung, Bulletin lesen!', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12))),
                 const SizedBox(height: 3),
                 Text('SLF · ${_hm(a?.published)} · nächstes ${_hm(a?.nextUpdate)}  ›', style: small?.copyWith(fontSize: 11)),
@@ -428,7 +488,20 @@ class WeatherCard extends StatelessWidget {
   final Weather? w;
   final String title;
   final String? error;
-  const WeatherCard(this.w, this.title, {this.error, super.key});
+  final bool hours;
+  const WeatherCard(this.w, this.title, {this.error, this.hours = true, super.key});
+
+  static IconData icon(int? c, double? snow) {
+    if ((snow ?? 0) > 0) return Icons.ac_unit;
+    if (c == null) return Icons.cloud_outlined;
+    if (c <= 1) return Icons.wb_sunny;
+    if (c == 2) return Icons.wb_cloudy;
+    if (c == 3) return Icons.cloud;
+    if (c == 45 || c == 48) return Icons.foggy;
+    if ((c >= 71 && c <= 77) || c == 85 || c == 86) return Icons.ac_unit;
+    if (c >= 95) return Icons.thunderstorm;
+    return Icons.water_drop;
+  }
   @override
   Widget build(BuildContext context) {
     final small = Theme.of(context).textTheme.bodySmall;
@@ -455,8 +528,35 @@ class WeatherCard extends StatelessWidget {
               cell(Icons.ac_unit, '${_n(w!.snowToday)}/${_n(w!.snowYesterday)}', 'Neuschnee cm'),
               cell(Icons.landscape, _n(w!.freezing), '0°-Grenze m'),
             ]),
+            if (hours && w!.hours.isNotEmpty) ...[
+              const Divider(height: 14),
+              SizedBox(
+                height: 80,
+                child: ListView(scrollDirection: Axis.horizontal, children: [
+                  for (final h in w!.hours)
+                    SizedBox(
+                      width: 50,
+                      child: Column(children: [
+                        Text('${h.time.hour}h', style: small?.copyWith(fontSize: 11)),
+                        Icon(icon(h.code, h.snow), size: 18, color: (h.snow ?? 0) > 0 ? const Color(0xFF3B8FD9) : null),
+                        Text('${_n(h.temp)}°', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                        Text((h.snow ?? 0) > 0 ? '${_n(h.snow, 1)} cm' : '${_n(h.gusts)} km/h', style: small?.copyWith(fontSize: 10)),
+                      ]),
+                    ),
+                ]),
+              ),
+            ],
+            if (w!.sunrise != null && w!.sunset != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Row(children: [
+                  const Icon(Icons.wb_twilight, size: 16, color: Color(0xFFF2A100)),
+                  const SizedBox(width: 4),
+                  Flexible(child: Text('Sonne ${_hm(w!.sunrise)} bis ${_hm(w!.sunset)}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600))),
+                ]),
+              ),
             const SizedBox(height: 4),
-            Text('Neuschnee heute/gestern · MeteoSchweiz ICON-CH via Open-Meteo · ${_hm(w!.fetchedAt)}', style: small?.copyWith(fontSize: 11)),
+            Text('Neuschnee heute/gestern${hours ? ' · Stundenwerte: Temp., Böen oder Neuschnee' : ''} · MeteoSchweiz ICON-CH via Open-Meteo · ${_hm(w!.fetchedAt)}', style: small?.copyWith(fontSize: 11)),
           ],
         ]),
       ),
@@ -465,15 +565,52 @@ class WeatherCard extends StatelessWidget {
 }
 
 class EmergencyCard extends StatelessWidget {
-  const EmergencyCard({super.key});
+  final AppState app;
+  const EmergencyCard(this.app, {super.key});
   @override
   Widget build(BuildContext context) => Card(
+        color: const Color(0x22D52B1E),
         child: ListTile(
-          leading: const Icon(Icons.emergency, color: red),
-          title: const Text('Notruf Rega 1414 · Euronotruf 112'),
-          onTap: () => launchUrl(Uri.parse('tel:1414')),
+          leading: const Icon(Icons.emergency, color: red, size: 30),
+          title: const Text('Notfall', style: TextStyle(fontWeight: FontWeight.w800)),
+          subtitle: const Text('Standort anzeigen, Rega 1414 anrufen, SMS senden'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => EmergencyPage(app))),
         ),
       );
+}
+
+class AmpelCard extends StatelessWidget {
+  final AmpelResult r;
+  const AmpelCard(this.r, {super.key});
+  @override
+  Widget build(BuildContext context) {
+    final c = ampelColor[r.ampel]!;
+    return Card(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14), side: BorderSide(color: c, width: 2)),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Column(children: [
+            for (final a in [Ampel.rot, Ampel.gelb, Ampel.gruen])
+              Container(
+                width: 18, height: 18, margin: const EdgeInsets.only(bottom: 3),
+                decoration: BoxDecoration(shape: BoxShape.circle, color: r.ampel == a ? ampelColor[a] : ampelColor[a]!.withValues(alpha: .18)),
+              ),
+          ]),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('Lawinen-Ampel: ${ampelTitle[r.ampel]}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: c)),
+              for (final x in r.reasons) Text('• $x', style: const TextStyle(fontSize: 13)),
+              const SizedBox(height: 3),
+              Text('Einfache Faustregel aus Bulletin, Tour-Exposition und Wetter. Ersetzt nicht das Lesen des Bulletins und die Beurteilung vor Ort.', style: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 11)),
+            ]),
+          ),
+        ]),
+      ),
+    );
+  }
 }
 
 // ---------------------------------------------------------------- Seiten
@@ -499,7 +636,7 @@ class StartPage extends StatelessWidget {
         const SizedBox(height: 8),
         LocationBar(app),
         AvalancheCard(app, app.here),
-        WeatherCard(app.hereWeather, 'Wetter bei ${app.hereName}', error: app.weatherError),
+        WeatherCard(app.hereWeather, 'Wetter bei ${app.hereName}', error: app.weatherError, hours: false),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
           child: Row(children: [
@@ -511,7 +648,7 @@ class StartPage extends StatelessWidget {
         Text('${near.length} Touren im Umkreis von ${app.radius.round()} km', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
         for (final t in near.take(4)) TourTile(app, t),
         if (near.isEmpty) const Padding(padding: EdgeInsets.all(16), child: Text('Keine Tour im Umkreis. Vergrössere den Umkreis.')),
-        const EmergencyCard(),
+        EmergencyCard(app),
       ]),
     );
   }
@@ -527,10 +664,20 @@ class ToursPage extends StatefulWidget {
 class _ToursPageState extends State<ToursPage> {
   Level? filter;
   String q = '';
+  String sort = 'Distanz';
+  static const sorts = ['Distanz', 'Schwierigkeit', 'Dauer', 'Höhenmeter', 'Gipfelhöhe'];
   @override
   Widget build(BuildContext context) {
     final app = widget.app;
     final l = app.nearTours().where((t) => (filter == null || t.level == filter) && t.name.toLowerCase().contains(q.toLowerCase())).toList();
+    int Function(Tour, Tour)? cmp = switch (sort) {
+      'Schwierigkeit' => (a, b) => a.level.index.compareTo(b.level.index),
+      'Dauer' => (a, b) => maxMinutes(a.time).compareTo(maxMinutes(b.time)),
+      'Höhenmeter' => (a, b) => a.ascent.compareTo(b.ascent),
+      'Gipfelhöhe' => (a, b) => b.summitAlt.compareTo(a.summitAlt),
+      _ => null,
+    };
+    if (cmp != null) l.sort(cmp);
     return ListView(padding: const EdgeInsets.all(14), children: [
       const Text('Touren', style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
       const SizedBox(height: 8),
@@ -541,8 +688,15 @@ class _ToursPageState extends State<ToursPage> {
         ChoiceChip(label: const Text('Alle'), selected: filter == null, onSelected: (_) => setState(() => filter = null)),
         for (final lv in Level.values) ChoiceChip(label: Text(levelName[lv]!), selected: filter == lv, onSelected: (_) => setState(() => filter = lv)),
       ]),
+      Row(children: [
+        const Icon(Icons.sort, size: 20),
+        const SizedBox(width: 6),
+        const Text('Sortieren nach'),
+        const SizedBox(width: 8),
+        Flexible(child: DropdownButton<String>(isExpanded: true, value: sort, items: [for (final x in sorts) DropdownMenuItem(value: x, child: Text(x))], onChanged: (v) => setState(() => sort = v ?? sort))),
+      ]),
       const SizedBox(height: 6),
-      Text('${l.length} Touren · Leicht = SAC L bis WS, Mittel = WS+ bis ZS, Schwer = ZS+ und mehr', style: Theme.of(context).textTheme.bodySmall),
+      Text('${l.length} Touren · Leicht = SAC L bis WS, Mittel = WS+ bis ZS, Schwer = ZS+ und mehr · Punkt = Lawinen-Ampel', style: Theme.of(context).textTheme.bodySmall),
       for (final t in l) TourTile(app, t),
       if (l.isEmpty) const Padding(padding: EdgeInsets.all(16), child: Text('Keine Tour gefunden. Ändere Filter, Suche oder Umkreis.')),
     ]);
@@ -569,13 +723,61 @@ class ProfilePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final done = tours.where((t) => app.badges.containsKey(t.id)).toList();
+    final log = app.log.reversed.toList();
+    final totalHm = app.log.fold<int>(0, (s, e) => s + (e.tour?.ascent ?? 0));
+    const h = TextStyle(fontWeight: FontWeight.w700, fontSize: 17);
     return ListView(padding: const EdgeInsets.all(14), children: [
       const Text('Profil', style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
       const SizedBox(height: 12),
-      Text('Gipfel-Abzeichen (${done.length})', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
+      const Text('Tourenbuch', style: h),
+      Text('${app.log.length} Gipfel · ${app.log.map((e) => e.tourId).toSet().length} verschiedene · $totalHm Höhenmeter', style: Theme.of(context).textTheme.bodySmall),
+      if (log.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 6), child: Text('Noch leer. Erreiche einen Gipfel mit «Tour starten», dann wird er hier eingetragen.')),
+      for (final e in log)
+        Card(
+          child: ListTile(
+            dense: true,
+            leading: const Icon(Icons.flag),
+            title: Text(e.tour?.name ?? e.tourId, style: const TextStyle(fontWeight: FontWeight.w700)),
+            subtitle: Text('${_date(e.summitAt)} ${_hm(e.summitAt)} · ↑ ${e.tour?.ascent ?? '?'} m${e.minutes > 0 ? ' · Aufstieg ${e.minutes ~/ 60}:${(e.minutes % 60).toString().padLeft(2, '0')} h' : ''}'),
+            trailing: IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Löschen', onPressed: () => app.removeLog(e)),
+          ),
+        ),
+      const SizedBox(height: 16),
+      const Text('Abzeichen', style: h),
+      const SizedBox(height: 6),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        for (final a in achievements) AchievementBadge(a, a.done(app.log)),
+      ]),
+      const SizedBox(height: 16),
+      Text('Gipfel-Sammlung (${done.length})', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
       const SizedBox(height: 6),
       if (done.isEmpty) const Text('Noch keine Abzeichen. Erreiche einen Gipfel mit der Navigation.'),
       Wrap(spacing: 8, runSpacing: 8, children: [for (final t in done) Badge(t, app.badges[t.id]!)]),
+      const SizedBox(height: 20),
+      const Text('Notfallkontakt', style: h),
+      const Text('Diese Nummer bekommt im Notfall per SMS deinen Standort (du musst die SMS selbst absenden).'),
+      TextFormField(
+        initialValue: app.sosNumber,
+        keyboardType: TextInputType.phone,
+        decoration: const InputDecoration(prefixIcon: Icon(Icons.contact_phone), hintText: 'z.B. 079 123 45 67', border: OutlineInputBorder()),
+        onChanged: app.setSos,
+      ),
+      const SizedBox(height: 20),
+      const Text('Offline-Karten', style: h),
+      FutureBuilder<int>(
+        future: TileCache.sizeBytes(),
+        builder: (c, snap) => Text('Gespeichert: ${app.offline.length} Touren · ${((snap.data ?? 0) / 1e6).toStringAsFixed(1)} MB'),
+      ),
+      TextButton.icon(
+        icon: const Icon(Icons.delete_sweep),
+        label: const Text('Alle Offline-Karten löschen'),
+        onPressed: () async {
+          await TileCache.clear();
+          for (final id in app.offline.toList()) {
+            app.setOffline(id, false);
+          }
+        },
+      ),
       const SizedBox(height: 20),
       const Text('Design', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
       const SizedBox(height: 6),
@@ -594,6 +796,29 @@ class ProfilePage extends StatelessWidget {
       TextButton(onPressed: () => openUrl('https://www.slf.ch'), child: const Text('www.slf.ch')),
     ]);
   }
+}
+
+class AchievementBadge extends StatelessWidget {
+  final Achievement a;
+  final bool done;
+  const AchievementBadge(this.a, this.done, {super.key});
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: 104,
+        child: Opacity(
+          opacity: done ? 1 : .35,
+          child: Column(children: [
+            Container(
+              width: 56, height: 56,
+              decoration: BoxDecoration(shape: BoxShape.circle, color: done ? glacier : Colors.grey, border: Border.all(color: done ? const Color(0xFFFFD400) : Colors.grey.shade400, width: 4)),
+              child: Icon(done ? a.icon : Icons.lock, color: Colors.white),
+            ),
+            const SizedBox(height: 3),
+            Text(a.title, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
+            Text(a.text, textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 10)),
+          ]),
+        ),
+      );
 }
 
 class Badge extends StatelessWidget {
@@ -626,12 +851,13 @@ class Badge extends StatelessWidget {
 class SwissMap extends StatelessWidget {
   final Tour t;
   final LatLng? me;
-  final bool aerial, slope;
+  final bool aerial, slope, offline;
   final MapController? controller;
   final LatLng? center;
   final double zoom;
-  const SwissMap(this.t, {this.me, this.aerial = false, this.slope = false, this.controller, this.center, this.zoom = 13.5, super.key});
+  const SwissMap(this.t, {this.me, this.aerial = false, this.slope = false, this.controller, this.center, this.zoom = 13.5, this.offline = false, super.key});
 
+  static final _tiles = CachedTileProvider();
   static String layer(String id, String ext) => 'https://wmts.geo.admin.ch/1.0.0/$id/default/current/3857/{z}/{x}/{y}.$ext';
 
   @override
@@ -641,9 +867,9 @@ class SwissMap extends StatelessWidget {
       mapController: controller,
       options: MapOptions(initialCenter: c, initialZoom: zoom, minZoom: 8, maxZoom: 18),
       children: [
-        TileLayer(urlTemplate: layer(aerial ? 'ch.swisstopo.swissimage' : 'ch.swisstopo.pixelkarte-farbe', 'jpeg'), userAgentPackageName: 'ch.skitouren.skitouren', maxNativeZoom: 18),
-        if (slope) Opacity(opacity: .55, child: TileLayer(urlTemplate: layer('ch.swisstopo-karto.hangneigung', 'png'), userAgentPackageName: 'ch.skitouren.skitouren', maxNativeZoom: 17)),
-        TileLayer(urlTemplate: layer('ch.swisstopo-karto.skitouren', 'png'), userAgentPackageName: 'ch.skitouren.skitouren', maxNativeZoom: 17),
+        TileLayer(urlTemplate: layer(aerial ? 'ch.swisstopo.swissimage' : 'ch.swisstopo.pixelkarte-farbe', 'jpeg'), tileProvider: _tiles, userAgentPackageName: 'ch.skitouren.skitouren', maxNativeZoom: offline && !aerial ? 16 : 18),
+        if (slope) Opacity(opacity: .55, child: TileLayer(urlTemplate: layer('ch.swisstopo-karto.hangneigung', 'png'), tileProvider: _tiles, userAgentPackageName: 'ch.skitouren.skitouren', maxNativeZoom: offline ? 16 : 17)),
+        TileLayer(urlTemplate: layer('ch.swisstopo-karto.skitouren', 'png'), tileProvider: _tiles, userAgentPackageName: 'ch.skitouren.skitouren', maxNativeZoom: offline ? 16 : 17),
         MarkerLayer(markers: [
           Marker(point: t.startPos, width: 34, height: 34, child: const CircleAvatar(backgroundColor: glacier, child: Text('S', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800)))),
           if (t.summitPos != null) Marker(point: t.summitPos!, width: 34, height: 34, child: const Icon(Icons.flag, color: red, size: 32)),
@@ -669,6 +895,7 @@ class _DetailPageState extends State<DetailPage> {
   Weather? w;
   String? err;
   bool aerial = false, slope = true;
+  double? dl; // Download-Fortschritt 0..1
 
   @override
   void initState() {
@@ -686,17 +913,61 @@ class _DetailPageState extends State<DetailPage> {
     }
   }
 
+  Future<void> _download() async {
+    final t = widget.t;
+    final urls = tileUrls(t.startPos, t.summitPos ?? t.startPos, layers: [
+      ('ch.swisstopo.pixelkarte-farbe', 'jpeg', 16),
+      ('ch.swisstopo-karto.skitouren', 'png', 16),
+      ('ch.swisstopo-karto.hangneigung', 'png', 16),
+    ]);
+    setState(() => dl = 0);
+    final failed = await downloadTiles(urls, (d, n) {
+      if (mounted) setState(() => dl = d / n);
+    });
+    if (!mounted) return;
+    setState(() => dl = null);
+    if (failed == 0) widget.app.setOffline(t.id, true);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(failed == 0 ? 'Karte gespeichert (${urls.length} Kacheln). Sie geht jetzt auch ohne Netz.' : '$failed von ${urls.length} Kacheln fehlen. Mit WLAN nochmal versuchen.'),
+    ));
+  }
+
+  /// Spätester sinnvoller Start: Sonnenuntergang minus längste Aufstiegszeit minus 1:30 h für Abfahrt und Reserve.
+  DateTime? _latestStart() {
+    final sunset = w?.sunset;
+    final m = maxMinutes(widget.t.time);
+    if (sunset == null || m == 0) return null;
+    return sunset.subtract(Duration(minutes: m + 90));
+  }
+
   Future<void> _start() async {
-    final checks = [false, false, false];
+    final labels = [
+      'Ich habe das aktuelle Lawinenbulletin gelesen',
+      'LVS ist eingeschaltet (Senden) und wir haben den Gruppencheck gemacht',
+      'Schaufel und Sonde sind im Rucksack',
+      'Handy ist geladen, Notruf Rega 1414 bekannt',
+      'Die Tour passt zu unserem Können, zur Gruppe und zum Wetter',
+      'Wir haben eine Umkehrzeit abgemacht${_latestStart() == null ? '' : ' (spätester Start ca. ${_hm(_latestStart())})'}',
+    ];
+    final checks = List.filled(labels.length, false);
+    final amp = rateHere(widget.app, widget.t, w);
     final ok = await showDialog<bool>(
       context: context,
       builder: (c) => StatefulBuilder(builder: (c, set) {
-        const labels = ['Ich habe das aktuelle Lawinenbulletin gelesen', 'LVS, Schaufel und Sonde dabei und getestet', 'Die Tour passt zu meinem Können und zum Wetter'];
         return AlertDialog(
           title: const Text('Vor dem Start'),
-          content: Column(mainAxisSize: MainAxisSize.min, children: [
-            for (var i = 0; i < 3; i++) CheckboxListTile(value: checks[i], title: Text(labels[i]), onChanged: (v) => set(() => checks[i] = v ?? false)),
-          ]),
+          content: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              if (amp.ampel == Ampel.rot || amp.ampel == Ampel.grau)
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  margin: const EdgeInsets.only(bottom: 6),
+                  decoration: BoxDecoration(color: ampelColor[amp.ampel]!.withValues(alpha: .15), borderRadius: BorderRadius.circular(8)),
+                  child: Text('Lawinen-Ampel ${ampelTitle[amp.ampel]}: ${amp.reasons.first} Überlegt euch gut, ob ihr heute geht.', style: const TextStyle(fontWeight: FontWeight.w700)),
+                ),
+              for (var i = 0; i < labels.length; i++) CheckboxListTile(dense: true, value: checks[i], title: Text(labels[i]), onChanged: (v) => set(() => checks[i] = v ?? false)),
+            ]),
+          ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Abbrechen')),
             FilledButton(onPressed: checks.every((x) => x) ? () => Navigator.pop(c, true) : null, child: const Text('Tour starten')),
@@ -731,7 +1002,7 @@ class _DetailPageState extends State<DetailPage> {
           const SizedBox(height: 10),
           ClipRRect(
             borderRadius: BorderRadius.circular(14),
-            child: SizedBox(height: 300, child: SwissMap(t, me: app.gps, aerial: aerial, slope: slope)),
+            child: SizedBox(height: 300, child: SwissMap(t, me: app.gps, aerial: aerial, slope: slope, offline: app.offline.contains(t.id))),
           ),
           Wrap(spacing: 8, children: [
             FilterChip(label: const Text('Luftbild'), selected: aerial, onSelected: (v) => setState(() => aerial = v)),
@@ -739,14 +1010,30 @@ class _DetailPageState extends State<DetailPage> {
           ]),
           Text('Rote Linien: Skirouten von swisstopo. S = Start, Fahne = Gipfel.', style: Theme.of(context).textTheme.bodySmall),
           const SizedBox(height: 8),
+          AmpelCard(rateHere(app, t, w)),
           AvalancheCard(app, t.summitPos ?? t.startPos, lo: t.startAlt, hi: t.summitAlt, tour: t),
           WeatherCard(w, 'Wetter am Gipfel (${t.summitAlt} m)', error: err),
+          if (_latestStart() != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+              child: Text('Spätester Start heute ca. ${_hm(_latestStart())} (Sonnenuntergang ${_hm(w?.sunset)} minus ${t.time} Aufstieg minus 1:30 h Abfahrt und Reserve). Im Winter lieber viel früher.', style: Theme.of(context).textTheme.bodySmall),
+            ),
+          const SizedBox(height: 6),
+          if (dl != null)
+            Column(children: [LinearProgressIndicator(value: dl), Text('Karte wird gespeichert… ${((dl ?? 0) * 100).round()} %')])
+          else
+            OutlinedButton.icon(
+              onPressed: _download,
+              icon: Icon(app.offline.contains(t.id) ? Icons.download_done : Icons.download),
+              label: Text(app.offline.contains(t.id) ? 'Offline-Karte gespeichert (neu laden)' : 'Karte offline speichern (für Berg ohne Netz)'),
+              style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(46)),
+            ),
           const SizedBox(height: 8),
           FilledButton.icon(onPressed: _start, icon: const Icon(Icons.navigation), label: const Text('Tour starten'), style: FilledButton.styleFrom(backgroundColor: red, minimumSize: const Size.fromHeight(50))),
           const SizedBox(height: 8),
           OutlinedButton.icon(onPressed: () => openUrl(t.sacUrl), icon: const Icon(Icons.open_in_new), label: const Text('Routenbeschreibung im SAC-Tourenportal'), style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(46))),
           const SizedBox(height: 8),
-          const EmergencyCard(),
+          EmergencyCard(app),
         ]),
       ),
     );
@@ -771,6 +1058,7 @@ class _NavPageState extends State<NavPage> {
   Position? pos;
   bool follow = true, aerial = false, celebrated = false;
   String? error;
+  final started = DateTime.now();
 
   @override
   void initState() {
@@ -791,18 +1079,26 @@ class _NavPageState extends State<NavPage> {
       final s = widget.t.summitPos;
       if (s != null && !celebrated && const Distance().as(LengthUnit.Meter, me, s) < 80) {
         celebrated = true;
-        widget.app.addBadge(widget.t.id);
-        _celebrate();
+        final mins = DateTime.now().difference(started).inMinutes;
+        _celebrate(widget.app.addSummit(widget.t, mins), mins);
       }
     }, onError: (e) => setState(() => error = '$e'));
   }
 
-  void _celebrate() => showDialog(
+  void _celebrate(List<Achievement> fresh, int mins) => showDialog(
         context: context,
         builder: (c) => AlertDialog(
           icon: const Icon(Icons.emoji_events, size: 48, color: Color(0xFFFFB300)),
           title: const Text('Glückwunsch!'),
-          content: Text('Du hast den Gipfel ${widget.t.name} (${widget.t.summitAlt} m) erreicht. Das Abzeichen ist in deinem Profil. Plane die Abfahrt sorgfältig.'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('Du hast den Gipfel ${widget.t.name} (${widget.t.summitAlt} m) erreicht, Aufstieg ${mins ~/ 60}:${(mins % 60).toString().padLeft(2, '0')} h. Er steht jetzt in deinem Tourenbuch. Plane die Abfahrt sorgfältig.'),
+            if (fresh.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              const Text('Neue Abzeichen:', style: TextStyle(fontWeight: FontWeight.w800)),
+              const SizedBox(height: 6),
+              Wrap(spacing: 8, runSpacing: 8, children: [for (final a in fresh) AchievementBadge(a, true)]),
+            ],
+          ]),
           actions: [FilledButton(onPressed: () => Navigator.pop(c), child: const Text('Danke'))],
         ),
       );
@@ -838,7 +1134,7 @@ class _NavPageState extends State<NavPage> {
     }
     return Scaffold(
       body: Stack(children: [
-        SwissMap(t, me: me, aerial: aerial, slope: true, controller: map, center: t.startPos, zoom: 15),
+        SwissMap(t, me: me, aerial: aerial, slope: true, controller: map, center: t.startPos, zoom: 15, offline: widget.app.offline.contains(t.id)),
         SafeArea(
           child: Column(children: [
             Card(
@@ -870,13 +1166,124 @@ class _NavPageState extends State<NavPage> {
                 padding: const EdgeInsets.all(10),
                 child: Row(children: [
                   Expanded(child: Text('${t.name} · SAC ${t.sac}', style: const TextStyle(fontWeight: FontWeight.w700))),
-                  TextButton(onPressed: () => launchUrl(Uri.parse('tel:1414')), child: const Text('Rega 1414')),
+                  TextButton.icon(
+                    onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => EmergencyPage(widget.app, pos: pos))),
+                    icon: const Icon(Icons.emergency, color: red),
+                    label: const Text('SOS', style: TextStyle(color: red, fontWeight: FontWeight.w800)),
+                  ),
                   FilledButton(style: FilledButton.styleFrom(backgroundColor: red), onPressed: () => Navigator.pop(context), child: const Text('Beenden')),
                 ]),
               ),
             ),
           ]),
         ),
+      ]),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- Notfall
+
+class EmergencyPage extends StatefulWidget {
+  final AppState app;
+  final Position? pos;
+  const EmergencyPage(this.app, {this.pos, super.key});
+  @override
+  State<EmergencyPage> createState() => _EmergencyPageState();
+}
+
+class _EmergencyPageState extends State<EmergencyPage> {
+  Position? pos;
+  String? error;
+
+  @override
+  void initState() {
+    super.initState();
+    pos = widget.pos;
+    _locate();
+  }
+
+  Future<void> _locate() async {
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) throw 'Standortdienst ist ausgeschaltet';
+      var perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.denied) perm = await Geolocator.requestPermission();
+      if (perm == LocationPermission.denied || perm == LocationPermission.deniedForever) throw 'Kein Zugriff auf den Standort';
+      final p = await Geolocator.getCurrentPosition(locationSettings: const LocationSettings(accuracy: LocationAccuracy.best, timeLimit: Duration(seconds: 30)));
+      if (mounted) setState(() { pos = p; error = null; });
+    } catch (e) {
+      if (mounted) setState(() => error = '$e');
+    }
+  }
+
+  String _text() {
+    final p = pos;
+    if (p == null) return 'NOTFALL Skitour. Standort unbekannt.';
+    return 'NOTFALL Skitour. Mein Standort: LV95 ${fmtLv95(p.latitude, p.longitude)}, '
+        'WGS84 ${p.latitude.toStringAsFixed(5)}, ${p.longitude.toStringAsFixed(5)}, '
+        'Höhe ca. ${p.altitude.round()} m, Genauigkeit ±${p.accuracy.round()} m. '
+        'Karte: https://map.geo.admin.ch/?swisssearch=${p.latitude.toStringAsFixed(5)},${p.longitude.toStringAsFixed(5)}';
+  }
+
+  Future<void> _sms() async {
+    final n = widget.app.sosNumber.replaceAll(' ', '');
+    await launchUrl(Uri.parse('sms:$n?body=${Uri.encodeComponent(_text())}'));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = pos;
+    const big = TextStyle(fontSize: 22, fontWeight: FontWeight.w800);
+    return Scaffold(
+      appBar: AppBar(title: const Text('Notfall'), backgroundColor: red, foregroundColor: Colors.white),
+      body: ListView(padding: const EdgeInsets.all(16), children: [
+        FilledButton.icon(
+          onPressed: () => launchUrl(Uri.parse('tel:1414')),
+          icon: const Icon(Icons.call, size: 28),
+          label: const Text('Rega 1414 anrufen', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+          style: FilledButton.styleFrom(backgroundColor: red, minimumSize: const Size.fromHeight(64)),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: () => launchUrl(Uri.parse('tel:112')),
+          icon: const Icon(Icons.call),
+          label: const Text('Euronotruf 112 (wenn Rega nicht geht)'),
+          style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(50)),
+        ),
+        const SizedBox(height: 18),
+        const Text('Dein Standort (der Rega vorlesen)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+        const SizedBox(height: 6),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: p == null
+                ? Text(error == null ? 'Suche GPS-Signal…' : 'GPS: $error')
+                : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    const Text('Schweizer Koordinaten (LV95)'),
+                    SelectableText(fmtLv95(p.latitude, p.longitude), style: big),
+                    const SizedBox(height: 8),
+                    const Text('GPS (WGS84)'),
+                    SelectableText('${p.latitude.toStringAsFixed(5)}, ${p.longitude.toStringAsFixed(5)}', style: big),
+                    const SizedBox(height: 8),
+                    Text('Höhe ca. ${p.altitude.round()} m · Genauigkeit ±${p.accuracy.round()} m · ${_hm(p.timestamp.toLocal())}'),
+                  ]),
+          ),
+        ),
+        TextButton.icon(onPressed: _locate, icon: const Icon(Icons.my_location), label: const Text('Standort neu bestimmen')),
+        const SizedBox(height: 10),
+        FilledButton.icon(
+          onPressed: _sms,
+          icon: const Icon(Icons.sms),
+          label: Text(widget.app.sosNumber.isEmpty ? 'Standort per SMS senden' : 'SMS an Notfallkontakt ${widget.app.sosNumber}'),
+          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+        ),
+        if (widget.app.sosNumber.isEmpty)
+          const Padding(padding: EdgeInsets.only(top: 4), child: Text('Tipp: Im Profil einen Notfallkontakt eintragen.')),
+        const SizedBox(height: 18),
+        const Text('Bei einem Lawinenunfall', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+        const Text('1. Unfallstelle beobachten, eigene Sicherheit beachten.\n2. Alarmieren (Rega 1414), wenn genug Leute da sind sofort, sonst zuerst suchen.\n3. Alle LVS auf Suchen stellen, Verschüttete orten, sondieren, schaufeln.\n4. Erste Hilfe, warm halten.'),
+        const SizedBox(height: 8),
+        Text('Tipp: Die offizielle App «Rega» sendet deinen Standort beim Alarm automatisch.', style: Theme.of(context).textTheme.bodySmall),
       ]),
     );
   }

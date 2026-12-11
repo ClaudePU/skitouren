@@ -22,13 +22,19 @@ class SlfService {
   static final _url = Uri.parse('https://aws.slf.ch/api/bulletin/caaml/v5/de/geojson');
   List<dynamic> _features = [];
   DateTime? fetchedAt;
+  String? raw; // zuletzt geladenes Bulletin (für Offline)
 
   Future<void> load() async {
     final r = await http.get(_url).timeout(const Duration(seconds: 25));
     if (r.statusCode != 200) throw Exception('SLF antwortet mit ${r.statusCode}');
-    final j = jsonDecode(utf8.decode(r.bodyBytes));
+    loadString(utf8.decode(r.bodyBytes), DateTime.now());
+  }
+
+  void loadString(String body, DateTime time) {
+    final j = jsonDecode(body);
     _features = (j is Map && j['features'] is List) ? j['features'] as List : [];
-    fetchedAt = DateTime.now();
+    raw = body;
+    fetchedAt = time;
   }
 
   bool get hasData => _features.isNotEmpty;
@@ -50,7 +56,13 @@ class SlfService {
         if (lb != null && hi < lb) continue;
         if (ub != null && lo > ub) continue;
         final v = _dangerValues['${d['mainValue']}'] ?? 0;
-        if (v > level) level = v;
+        if (v < level) continue;
+        if (v > level) {
+          // Nur die Angaben der höchsten Stufe zeigen (wie im Bulletin)
+          level = v;
+          aspects.clear();
+          elev.clear();
+        }
         for (final a in (d['aspects'] as List? ?? [])) {
           aspects.add('$a');
         }
@@ -107,10 +119,20 @@ class SlfService {
   }
 }
 
+class HourWeather {
+  final DateTime time;
+  final double? temp, gusts, snow;
+  final int? code;
+  HourWeather(this.time, this.temp, this.gusts, this.snow, this.code);
+}
+
 class Weather {
   final double? temp, wind, gusts, snowYesterday, snowToday, freezing;
   final DateTime fetchedAt;
-  Weather(this.temp, this.wind, this.gusts, this.snowYesterday, this.snowToday, this.freezing, this.fetchedAt);
+  final DateTime? sunrise, sunset;
+  final List<HourWeather> hours; // die nächsten 12 Stunden
+  Weather(this.temp, this.wind, this.gusts, this.snowYesterday, this.snowToday, this.freezing, this.fetchedAt,
+      {this.sunrise, this.sunset, this.hours = const []});
 }
 
 /// Wetter aus den MeteoSchweiz-Modellen (ICON-CH) über Open-Meteo.
@@ -127,9 +149,10 @@ class WeatherService {
       'longitude': p.longitude.toStringAsFixed(4),
       if (elevation != null) 'elevation': '$elevation',
       'current': 'temperature_2m,wind_speed_10m,wind_gusts_10m,freezing_level_height',
-      'daily': 'snowfall_sum',
+      'daily': 'snowfall_sum,sunrise,sunset',
+      'hourly': 'temperature_2m,wind_gusts_10m,snowfall,weather_code',
       'past_days': '1',
-      'forecast_days': '1',
+      'forecast_days': '2',
       'models': 'meteoswiss_icon_seamless',
       'timezone': 'Europe/Zurich',
     });
@@ -137,8 +160,24 @@ class WeatherService {
     if (r.statusCode != 200) throw Exception('Wetterdienst antwortet mit ${r.statusCode}');
     final j = jsonDecode(r.body) as Map;
     final cur = (j['current'] as Map?) ?? {};
-    final snow = ((j['daily'] as Map?)?['snowfall_sum'] as List?) ?? [];
+    final daily = (j['daily'] as Map?) ?? {};
+    final snow = (daily['snowfall_sum'] as List?) ?? [];
     double? n(dynamic v) => v is num ? v.toDouble() : null;
+    // Tag 0 = gestern, Tag 1 = heute
+    DateTime? day(String k) {
+      final l = daily[k];
+      return (l is List && l.length > 1) ? DateTime.tryParse('${l[1]}') : null;
+    }
+    final hours = <HourWeather>[];
+    final h = (j['hourly'] as Map?) ?? {};
+    final times = (h['time'] as List?) ?? [];
+    final now = DateTime.now().subtract(const Duration(minutes: 59));
+    for (var i = 0; i < times.length && hours.length < 12; i++) {
+      final t = DateTime.tryParse('${times[i]}');
+      if (t == null || t.isBefore(now)) continue;
+      dynamic at(String k) => (h[k] is List && (h[k] as List).length > i) ? (h[k] as List)[i] : null;
+      hours.add(HourWeather(t, n(at('temperature_2m')), n(at('wind_gusts_10m')), n(at('snowfall')), (at('weather_code') as num?)?.toInt()));
+    }
     final w = Weather(
       n(cur['temperature_2m']),
       n(cur['wind_speed_10m']),
@@ -147,6 +186,9 @@ class WeatherService {
       snow.length > 1 ? n(snow[1]) : null,
       n(cur['freezing_level_height']),
       DateTime.now(),
+      sunrise: day('sunrise'),
+      sunset: day('sunset'),
+      hours: hours,
     );
     _cache[key] = w;
     return w;
