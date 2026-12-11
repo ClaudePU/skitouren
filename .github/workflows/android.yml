@@ -18,6 +18,18 @@ jobs:
         with:
           channel: stable
           flutter-version: 3.50.1
+      - name: Festen Schluessel bereitstellen
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SKITOUREN_KEYSTORE_BASE64 }}
+          KEY_PASSWORD: ${{ secrets.SKITOUREN_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Secrets SKITOUREN_KEYSTORE_BASE64 und SKITOUREN_KEY_PASSWORD fehlen (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/skitouren.jks"
+          echo "SKITOUREN_KEYSTORE=$RUNNER_TEMP/skitouren.jks" >> "$GITHUB_ENV"
+          echo "SKITOUREN_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
