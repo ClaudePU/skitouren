@@ -29,11 +29,27 @@ android {
         versionName = flutter.versionName
     }
 
+    // Fester Schluessel: kommt aus den GitHub-Secrets (siehe Workflow).
+    // Ohne Schluessel wird wie bisher mit dem Debug-Schluessel signiert.
+    val keystoreFile = System.getenv("SKITOUREN_KEYSTORE")?.let { file(it) }
+    val keystorePassword = System.getenv("SKITOUREN_KEY_PASSWORD")
+    val hasReleaseKey = keystoreFile != null && keystoreFile.exists() && !keystorePassword.isNullOrEmpty()
+
+    signingConfigs {
+        if (hasReleaseKey) {
+            create("release") {
+                storeFile = keystoreFile
+                storePassword = keystorePassword
+                keyAlias = "skitouren"
+                keyPassword = keystorePassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKey) signingConfigs.getByName("release")
+                            else signingConfigs.getByName("debug")
         }
     }
 }
