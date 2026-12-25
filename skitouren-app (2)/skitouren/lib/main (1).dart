@@ -10,6 +10,7 @@ import 'package:latlong2/latlong.dart' hide Path;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'offline.dart';
+import 'privacy.dart';
 import 'safety.dart';
 import 'tracks.dart';
 import 'services.dart';
@@ -46,6 +47,7 @@ class AppState extends ChangeNotifier {
   List<Track> tracks = [];
   List<String> group = [];
   bool saver = false; // Akku-Sparmodus
+  bool privacyOk = true; // Hinweis zum Standort schon bestätigt?
 
   Weather? hereWeather;
   String? slfError, weatherError;
@@ -72,10 +74,11 @@ class AppState extends ChangeNotifier {
     offline = (p.getStringList('offline') ?? []).toSet();
     group = p.getStringList('group') ?? [];
     saver = p.getBool('saver') ?? false;
+    privacyOk = p.getBool('privacy_ok') ?? false;
     routes = await TrackStore.loadRoutes();
     tracks = await TrackStore.loadTracks();
     notifyListeners();
-    if (useGps) await locate();
+    if (useGps && privacyOk) await locate();
     await refresh();
     _timer = Timer.periodic(const Duration(minutes: 10), (_) => refresh());
   }
@@ -183,6 +186,38 @@ class AppState extends ChangeNotifier {
   void setSos(String n) { sosNumber = n.trim(); _save(); notifyListeners(); }
   void setOffline(String id, bool v) { v ? offline.add(id) : offline.remove(id); _save(); notifyListeners(); }
 
+  Future<void> acceptPrivacy() async {
+    privacyOk = true;
+    await _prefs?.setBool('privacy_ok', true);
+    notifyListeners();
+    if (useGps) {
+      await locate();
+      await refresh();
+    }
+  }
+
+  /// Löscht alle gespeicherten Daten auf dem Handy.
+  Future<void> deleteAll() async {
+    await _prefs?.clear();
+    await TileCache.clear();
+    await TileCache.writeText('slf.json', '');
+    routes = {};
+    tracks = [];
+    await TrackStore.saveRoutes(routes);
+    await TrackStore.saveTracks(tracks);
+    saved = {};
+    badges = {};
+    log = [];
+    group = [];
+    sosNumber = '';
+    offline = {};
+    saver = false;
+    radius = 8;
+    theme = ThemeMode.system;
+    privacyOk = false;
+    notifyListeners();
+  }
+
   void setTheme(ThemeMode m) { theme = m; _save(); notifyListeners(); }
   void setRadius(double r) { radius = r; _save(); notifyListeners(); }
   void setPlace(String? p) {
@@ -273,9 +308,37 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int tab = 0;
+  bool asked = false;
+
+  void _askPrivacy() {
+    if (asked) return;
+    asked = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (c) => AlertDialog(
+          icon: const Icon(Icons.location_on, size: 40),
+          title: const Text('Standort und Datenschutz'),
+          content: const Text(
+            'Die App braucht deinen Standort, wenn sie offen ist: für Touren in deiner Nähe, Lawinen- und Wetterdaten für deinen Ort, die Navigation und die Notfall-Seite.\n\n'
+            'Für das Wetter gehen die Koordinaten an Open-Meteo, die Karten kommen von swisstopo. Wir selbst sammeln keine Daten, alles bleibt auf deinem Handy.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.push(c, MaterialPageRoute(builder: (_) => const PrivacyPage())), child: const Text('Mehr lesen')),
+            FilledButton(onPressed: () => Navigator.pop(c), child: const Text('Verstanden')),
+          ],
+        ),
+      );
+      await widget.app.acceptPrivacy();
+      asked = false;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = widget.app;
+    if (!app.privacyOk) _askPrivacy();
     final pages = [StartPage(app), ToursPage(app), SavedPage(app), ProfilePage(app)];
     return Scaffold(
       body: SafeArea(child: pages[tab]),
@@ -894,6 +957,35 @@ class ProfilePage extends StatelessWidget {
         ],
         selected: {app.theme},
         onSelectionChanged: (s) => app.setTheme(s.first),
+      ),
+      const SizedBox(height: 20),
+      const Text('Datenschutz', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.privacy_tip_outlined),
+        title: const Text('Datenschutzerklärung lesen'),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PrivacyPage())),
+      ),
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.delete_forever, color: red),
+        title: const Text('Alle Daten löschen', style: TextStyle(color: red)),
+        subtitle: const Text('Tourenbuch, Aufzeichnungen, Routen, Gruppe, Notfallnummer, Offline-Karten und Einstellungen'),
+        onTap: () async {
+          final ok = await showDialog<bool>(
+            context: context,
+            builder: (c) => AlertDialog(
+              title: const Text('Wirklich alles löschen?'),
+              content: const Text('Das kann man nicht rückgängig machen.'),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Abbrechen')),
+                FilledButton(style: FilledButton.styleFrom(backgroundColor: red), onPressed: () => Navigator.pop(c, true), child: const Text('Löschen')),
+              ],
+            ),
+          );
+          if (ok == true) await app.deleteAll();
+        },
       ),
       const SizedBox(height: 20),
       const Text('Quellen', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
