@@ -51,6 +51,10 @@ const tours = <Tour>[
   Tour(id: 'wasserberg', name: 'Wasserbergfirst', start: 'Schwarzenbach (Bisisthal)', startAlt: 970, summitAlt: 2340, ascent: 1370, time: '3:30–4 h', sac: 'S-', level: Level.schwer, exposition: 'NO, SO, S', startPos: _bisisthal, summitPos: LatLng(46.9395, 8.7890), sacUrl: '${_sac}wasserbergfirst-2185/ski-touring/'),
   Tour(id: 'ross', name: 'Rossstock', start: 'Lidernenhütte SAC', startAlt: 1727, summitAlt: 2460, ascent: 750, time: 'ca. 2 h', sac: 'WS', level: Level.leicht, exposition: 'NW', startPos: _lidernen, summitPos: LatLng(46.9172, 8.7078), sacUrl: '${_sac}rossstock-sz-1567/ski-touring/von-der-lidernenhuette-sac-1345', note: _lidNote),
   Tour(id: 'chaiser', name: 'Chaiserstock', start: 'Lidernenhütte SAC', startAlt: 1727, summitAlt: 2514, ascent: 790, time: '2:30–3 h', sac: 'ZS', level: Level.mittel, exposition: 'W, NW', startPos: _lidernen, summitPos: LatLng(46.9284, 8.7286), sacUrl: '${_sac}chaiserstock-lidernen-331/ski-touring', note: _lidNote),
+  // Glarnerland (SAC-Tourenportal, abgerufen 25.12.2026)
+  Tour(id: 'schilt', name: 'Schilt (GL)', start: 'Fronalp (Mollis), Skilift Schilt', startAlt: 1583, summitAlt: 2298, ascent: 720, time: '2 h', sac: 'WS', level: Level.leicht, exposition: 'N, NO, NW', startPos: LatLng(47.0653, 9.0980), summitPos: LatLng(47.0443, 9.1123), sacUrl: '${_sac}schilt-gl-1710/ski-touring/from-fronalp-mollis-summit-station-of-a-ski-lift-2634', note: 'Bus auf Bestellung ab Bahnhof Näfels-Mollis zum Parkplatz Chängel (079 693 49 49). Abfahrt nach Mollis nur bei genug Schnee.'),
+  Tour(id: 'leuggel', name: 'Leuggelstock', start: 'Brunnenberg, Bergstation Seilbahn (Luchsingen)', startAlt: 1095, summitAlt: 1726, ascent: 660, time: '1:45 h', sac: 'WS-', level: Level.leicht, exposition: 'S, SW', startPos: LatLng(46.9700, 9.0227), summitPos: LatLng(46.9901, 9.0326), sacUrl: '${_sac}leuggelstock-7667/ski-touring/from-brunnenberg-summit-station-of-the-aerial-cableway-2638', note: 'Seilbahn Luchsingen–Brunnenberg fährt im Winter nur zu wenigen Zeiten (058 611 80 80).'),
+  Tour(id: 'eggstock', name: 'Hinterer Eggstock', start: 'Ortstockhaus (Braunwald)', startAlt: 1772, summitAlt: 2434, ascent: 700, time: '2:30 h', sac: 'WS+', level: Level.mittel, exposition: 'SO, S', startPos: LatLng(46.9481, 8.9766), summitPos: LatLng(46.9598, 8.9708), sacUrl: '${_sac}hinterer-eggstock-550/ski-touring/from-ortstockhaus-2639', note: 'Drei kurze Steilstufen zwischen P. 1935 und P. 2148. Gipfelaufschwung steil, oft ist der Grat bei P. 2367 das Ziel.'),
 ];
 
 /// Ersatz-Standorte, falls GPS nicht verfügbar ist (swisstopo-Ortsnamensuche).
@@ -60,4 +64,6 @@ const places = <String, LatLng>{
   'Muotathal': LatLng(46.9739, 8.7622),
   'Alpthal': LatLng(47.0699, 8.7149),
   'Sattel': LatLng(47.0817, 8.6274),
+  'Glarus': LatLng(47.0424, 9.0645),
+  'Braunwald': LatLng(46.9413, 9.0000),
 };
