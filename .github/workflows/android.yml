@@ -31,8 +31,17 @@ jobs:
           echo "SKITOUREN_KEYSTORE=$RUNNER_TEMP/skitouren.jks" >> "$GITHUB_ENV"
           echo "SKITOUREN_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
       - run: flutter pub get
-      - run: flutter build apk --release
+      - name: App-Symbol erzeugen
+        run: dart run flutter_launcher_icons
+      - name: APK bauen (zum Installieren auf dem Handy)
+        run: flutter build apk --release
+      - name: AAB bauen (für den Google Play Store)
+        run: flutter build appbundle --release
       - uses: actions/upload-artifact@v6
         with:
           name: skitouren-android-app
           path: "skitouren-app (2)/skitouren/build/app/outputs/flutter-apk/app-release.apk"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: skitouren-play-store-aab
+          path: "skitouren-app (2)/skitouren/build/app/outputs/bundle/release/app-release.aab"
