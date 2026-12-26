@@ -9,8 +9,8 @@ jobs:
       run:
         working-directory: "skitouren-app (2)/skitouren"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -32,7 +32,7 @@ jobs:
           echo "SKITOUREN_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
       - run: flutter pub get
       - run: flutter build apk --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: skitouren-android-app
           path: "skitouren-app (2)/skitouren/build/app/outputs/flutter-apk/app-release.apk"
